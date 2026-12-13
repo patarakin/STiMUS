@@ -1,0 +1,2296 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.4" snapToGrid="true">
+  <code><![CDATA[;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; MUTUS-HAI: Mutualism in Texts and Understanding of Students,
+;;            with Human-AI participants
+;; NetLogo 7, version 1.0
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;
+;; Students work with the articles of a course wiki. A visit succeeds when
+;; the effective difficulty of the article lies in a band around the
+;; student's skill (the zone of proximal development, ZPD). Help lowers the
+;; effective difficulty: human-written quality, AI-written quality and the
+;; fading support of an AI tutor. Every student visit is classified by the
+;; source of its success (IND, ZPD-H, ZPD-AI, FAIL, EASY-OWN, EASY-AI).
+;;
+;; Interface: chooser scenario and sliders num-students, num-ai,
+;; ai-withdraw-tick, help-first-share. All other parameters are globals with
+;; values set in load-defaults and apply-scenario.
+;;
+;; Sections: SETUP, PARAMETERS, GO, VISIT, LEARNING AND FEEDBACK,
+;; CLASSIFICATION, AI PARTICIPANTS, STUDENT REQUESTS, ARTICLES,
+;; REPORTERS, UTILITIES.
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+globals [
+  ;; ---- parameters (load-defaults) ----
+  num-articles cluster-count cluster-spread
+  activity-mean activity-concentration perception-radius visit-cost
+  mutualism-strength regeneration-rate adaptation-rate skill-growth
+  renewal-rate offspring-sd
+  ai-role n-ai ai-authoring? ai-skill ai-activity ai-scaffolding
+  support-rate support-decay zpd-target diagnosis-noise
+  student-requests?
+  effort-mu1 effort-mu2 effort-mu3 manual-weight
+  trait-strength carry-requests carry-revision help-trait-link help-shift help-carry effort-noise
+  fill-only?               ; see or-default
+  ;; ---- constants of the wiki world (setup-constants) ----
+  fr-a fr-h gamma-conv eta-low kappa pi0 effort-min basal-cost
+  e-min e-wake r-dorm delta-v delta-q v-min reward-max v-renew
+  cluster-ring-radius zpd-below zpd-above cross-cluster-efficiency
+  scaffolding run-length cat-names
+  ;; ---- state and counters ----
+  run-seed cluster-centers mean-skill-0
+  total-visits total-fails total-services ai-services
+  renewal-count ai-authorships human-authorships
+  cat-run cat-tick cat-window interiorized-pairs
+  visit-records renewal-records
+  req-sessions req-ai-requests req-completions req-helps req-manual-revisions
+]
+
+breed [articles article]     ; created first: who = art-index
+breed [students student]
+breed [ai-agents ai-agent]
+
+articles-own [
+  art-index cluster-id
+  complexity        ; conceptual difficulty, [0, 1]
+  eff-complexity    ; c * (1 - scaffolding * quality - ai-scaffolding * support)
+  reward vitality
+  quality           ; all text quality
+  quality-ai        ; the part of quality written by AI
+  support           ; fading tutor support, [0, 1]
+  visit-count service-count alive? birth-tick generation
+]
+
+turtles-own [         ; shared by students and AI participants
+  activity energy skill skill-0
+  familiarity       ; list over articles: number of visits
+  succ-visits       ; list over articles: successful visits (tutors: all visits)
+  prev-article      ; source of carried concepts
+  active?
+]
+
+students-own [
+  effort mean-gain                  ; adaptive foraging
+  gain-ind gain-zpd-h gain-zpd-ai   ; skill gain by visit category
+  first-band                        ; per article: generation * 10 + category code
+  interiorized-count
+  cat-counts                        ; visits per category, order of cat-names
+  req-theta req-h req-e1 req-e2 req-e3 session-done? session-tick
+]
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; SETUP
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to startup
+  set fill-only? false
+  load-defaults
+end
+
+;; clear-all is not used: it would reset the parameter globals
+to setup
+  clear-turtles
+  clear-patches
+  clear-all-plots
+  apply-scenario
+  setup-constants
+  reset-counters
+  setup-seed
+  ask patches [ set pcolor 9.5 ]
+  set cluster-centers n-values cluster-count [ k ->
+    (list (cluster-ring-radius * sin (360 * k / cluster-count))
+          (cluster-ring-radius * cos (360 * k / cluster-count))) ]
+  setup-articles
+  setup-students
+  setup-ai                       ; after the students: they do not depend on num-ai
+  setup-requests                 ; draws only when student-requests? is on
+  ask students [ set skill-0 skill ]
+  set mean-skill-0 mean [ skill ] of students
+  reset-ticks
+end
+
+to setup-constants
+  set fr-a 2
+  set fr-h 1
+  set gamma-conv 0.5
+  set eta-low 0.3
+  set kappa 0.3
+  set pi0 0.5
+  set effort-min 0.001
+  set basal-cost 0.005
+  set e-min 0.05
+  set e-wake 0.3
+  set r-dorm 0.002
+  set delta-v 0.02
+  set delta-q 0.003
+  set v-min 0.1
+  set reward-max 1
+  set v-renew 0.3
+  set cluster-ring-radius 12
+  set zpd-below 0.20
+  set zpd-above 0.20
+  set cross-cluster-efficiency 0.8
+  set scaffolding 0.5
+  set run-length 150
+  set cat-names [ "FAIL" "IND" "ZPD-H" "ZPD-AI" "EASY-OWN" "EASY-AI" ]
+end
+
+to reset-counters
+  set total-visits 0
+  set total-fails 0
+  set total-services 0
+  set ai-services 0
+  set renewal-count 0
+  set ai-authorships 0
+  set human-authorships 0
+  set cat-run n-values 6 [ 0 ]
+  set cat-tick n-values 6 [ 0 ]
+  set cat-window []
+  set interiorized-pairs 0
+  set visit-records []
+  set renewal-records []
+  set req-sessions 0
+  set req-ai-requests 0
+  set req-completions 0
+  set req-helps 0
+  set req-manual-revisions 0
+end
+
+;; in BehaviorSpace the seed is the run number
+to setup-seed
+  set run-seed ifelse-value behaviorspace-run-number > 0
+    [ behaviorspace-run-number ] [ new-seed ]
+  random-seed run-seed
+end
+
+to setup-articles
+  create-articles num-articles [
+    set art-index who
+    set cluster-id who mod cluster-count
+    let c item cluster-id cluster-centers
+    setxy (clamp-x (item 0 c + random-normal 0 cluster-spread))
+          (clamp-y (item 1 c + random-normal 0 cluster-spread))
+    set complexity random-beta 2 2
+    set quality 0.1
+    set quality-ai 0
+    set support 0
+    set vitality 0.5
+    set reward reward-max
+    set visit-count 0
+    set service-count 0
+    set alive? true
+    set birth-tick 0
+    set generation 0
+    update-eff-complexity
+    set size 0.8 + vitality
+    set shape "square"
+    style-article
+  ]
+end
+
+to setup-students
+  create-students num-students [
+    set activity clip (random-beta (activity-mean * activity-concentration)
+                                   ((1 - activity-mean) * activity-concentration))
+                      0.01 0.99
+    set skill random-beta 2 3                 ; a novice-heavy study group
+    set energy 0.6
+    set active? true
+    set effort n-values num-articles [ 1 / num-articles ]
+    set mean-gain 0
+    set familiarity n-values num-articles [ 0 ]
+    set succ-visits n-values num-articles [ 0 ]
+    set first-band n-values num-articles [ -1 ]
+    set prev-article nobody
+    set gain-ind 0
+    set gain-zpd-h 0
+    set gain-zpd-ai 0
+    set interiorized-count 0
+    set cat-counts n-values 6 [ 0 ]
+    set req-theta 0
+    set req-h 0
+    set req-e1 0
+    set req-e2 0
+    set req-e3 0
+    set session-done? false
+    set session-tick -1
+    move-to one-of articles
+    setxy (clamp-x (xcor + random-normal 0 1)) (clamp-y (ycor + random-normal 0 1))
+    set shape "person"
+    set size 1.4
+    style-student
+  ]
+end
+
+;; AI participants: fixed skill and activity, energy 1, no learning,
+;; no dormancy
+to setup-ai
+  if n-ai > 0 [
+    create-ai-agents n-ai [
+      set skill ai-skill
+      set skill-0 ai-skill
+      set activity ai-activity
+      set energy 1
+      set active? true
+      set familiarity n-values num-articles [ 0 ]
+      set succ-visits n-values num-articles [ 0 ]
+      set prev-article nobody
+      move-to one-of articles
+      setxy (clamp-x (xcor + random-normal 0 1)) (clamp-y (ycor + random-normal 0 1))
+      set shape "circle"
+      set size 1.4
+      set color ifelse-value ai-role = "performer" [ orange ] [ cyan ]
+    ]
+  ]
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; PARAMETERS
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Scenarios (chooser scenario):
+;;   no AI             students and articles only (MUTUS v1.0, wiki world)
+;;   AI performer      num-ai performers: improve texts regardless of level
+;;   AI tutor          num-ai tutors: calibrated, fading support
+;;   requests: trait   writing sessions; effort follows a stable propensity
+;;   requests: switch  writing sessions; effort follows the first request
+;;   custom            the parameter globals are used as they are
+;; Every scenario except custom starts from load-defaults.
+
+to apply-scenario
+  if scenario = "custom" [
+    ;; a fresh BehaviorSpace worker has not run startup: fill what is unset
+    set fill-only? true
+    load-defaults
+    set fill-only? false
+    set n-ai num-ai
+    stop
+  ]
+  set fill-only? false
+  load-defaults
+  if scenario = "AI performer" [
+    set ai-role "performer"
+    set n-ai num-ai
+  ]
+  if scenario = "AI tutor" [
+    set ai-role "tutor"
+    set n-ai num-ai
+  ]
+  if scenario = "requests: trait" [
+    set student-requests? true
+    set trait-strength 0.75
+    set help-trait-link 1
+    set help-shift 0.5
+    set effort-noise 1.47
+    set effort-mu2 1.89
+    set effort-mu3 2.33
+  ]
+  if scenario = "requests: switch" [
+    set student-requests? true
+    set carry-requests -0.3       ; a weak first request is followed by more requests
+    set carry-revision 0.7        ; and by less manual revision
+    set help-carry 0.8
+    set help-shift 1.1
+    set effort-noise 1.62
+    set effort-mu2 2.17
+    set effort-mu3 2.43
+  ]
+end
+
+;; The default of a parameter. With fill-only? on, a value already set
+;; (non-zero) is kept; a global that was never set is 0.
+to-report or-default [ current value ]
+  report ifelse-value (fill-only? and current != 0) [ current ] [ value ]
+end
+
+to load-defaults
+  ;; world
+  set num-articles           or-default num-articles 98
+  set cluster-count          or-default cluster-count 6
+  set cluster-spread         or-default cluster-spread 3
+  set activity-mean          or-default activity-mean 0.3
+  set activity-concentration or-default activity-concentration 2
+  set perception-radius      or-default perception-radius 6
+  set visit-cost             or-default visit-cost 0.05
+  ;; mutualism, learning, renewal
+  set mutualism-strength     or-default mutualism-strength 0.1
+  set regeneration-rate      or-default regeneration-rate 0.2
+  set adaptation-rate        or-default adaptation-rate 5
+  set skill-growth           or-default skill-growth 0.02
+  set renewal-rate           or-default renewal-rate 0.05
+  set offspring-sd           or-default offspring-sd 0.05
+  ;; AI participants (none unless a scenario adds them)
+  set ai-role                or-default ai-role "performer"
+  set n-ai                   or-default n-ai 0
+  set ai-authoring?          or-default ai-authoring? true
+  set ai-skill               or-default ai-skill 0.9
+  set ai-activity            or-default ai-activity 0.9
+  set ai-scaffolding         or-default ai-scaffolding 0.5
+  set support-rate           or-default support-rate 0.3
+  set support-decay          or-default support-decay 0.02
+  set zpd-target             or-default zpd-target 0.15
+  set diagnosis-noise        or-default diagnosis-noise 0.05
+  ;; student requests: effort generator
+  set student-requests?      or-default student-requests? false
+  set effort-mu1             or-default effort-mu1 2.83   ; mean e1 of completers, 153 / 54
+  set effort-mu2             or-default effort-mu2 2
+  set effort-mu3             or-default effort-mu3 2
+  set manual-weight          or-default manual-weight 1
+  set trait-strength         or-default trait-strength 0
+  set carry-requests         or-default carry-requests 0
+  set carry-revision         or-default carry-revision 0
+  set help-trait-link        or-default help-trait-link 0
+  set help-shift             or-default help-shift 0
+  set help-carry             or-default help-carry 0
+  set effort-noise           or-default effort-noise 0.85
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; GO
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to go
+  if ticks >= run-length [ stop ]
+  set cat-tick n-values 6 [ 0 ]
+  ask students [ student-step ]
+  if ai-in-play? [ ask ai-agents [ ai-step ] ]
+  if any? ai-agents [ ask ai-agents [ set hidden? not ai-in-play? ] ]
+  update-articles
+  set cat-window lput cat-tick cat-window
+  if length cat-window > 10 [ set cat-window but-first cat-window ]
+  tick
+end
+
+;; AI participants act until ai-withdraw-tick (0 = never)
+to-report ai-in-play?
+  report any? ai-agents and (ai-withdraw-tick = 0 or ticks < ai-withdraw-tick)
+end
+
+to student-step
+  ifelse active? [
+    if random-float 1 < activity [ forage ]
+    set energy max list 0 (energy - basal-cost)
+    if energy < e-min [ set active? false ]
+  ] [
+    ;; dormant students recover slowly
+    set energy energy + r-dorm
+    if energy >= e-wake [ set active? true ]
+  ]
+  style-student
+end
+
+to forage
+  let perceived articles in-radius perception-radius
+  if not any? perceived [
+    rt random 360
+    if can-move? 1 [ fd 1 ]
+    stop
+  ]
+  let target choose-article perceived
+  move-to target
+  visit target
+  if student-requests? and not session-done? [ writing-session target ]
+end
+
+;; roulette with weight effort * vitality
+to-report choose-article [ candidates ]
+  let cand sort candidates
+  report roulette cand map [ r -> item ([art-index] of r) effort * [vitality] of r ] cand
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; VISIT: one procedure for students and AI performers
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to visit [ r ]
+  let idx [art-index] of r
+  let d-eff ([eff-complexity] of r) - skill
+  let eta handling-efficiency d-eff
+  let student? is-student? self
+
+  ;; consumption: Holling type II with novelty
+  let novelty exp (0 - kappa * item idx familiarity)
+  let rw [reward] of r
+  let g min list rw (eta * novelty * fr-a * rw / (1 + fr-a * fr-h * rw))
+  ask r [
+    set reward reward - g
+    set visit-count visit-count + 1
+  ]
+
+  ifelse eta = 0
+    [ if student? [ set total-fails total-fails + 1 ] ]
+    [ if random-float 1 < energy [ deliver-service r ] ]   ; AI: energy = 1
+
+  set familiarity replace-item idx familiarity (item idx familiarity + 1)
+  if eta > 0 [
+    set succ-visits replace-item idx succ-visits (item idx succ-visits + 1)
+    set prev-article r
+  ]
+
+  ifelse student? [
+    set energy clip (energy + gamma-conv * g - visit-cost) 0 1
+    let cat classify-visit r d-eff
+    let i position cat cat-names
+    set cat-run replace-item i cat-run (item i cat-run + 1)
+    set cat-tick replace-item i cat-tick (item i cat-tick + 1)
+    set cat-counts replace-item i cat-counts (item i cat-counts + 1)
+    record-visit "student" idx cat
+    track-interiorization r cat
+    develop-skill d-eff novelty cat
+    update-effort idx g
+    set total-visits total-visits + 1
+  ] [
+    record-visit "performer" idx "AI"
+  ]
+end
+
+;; the ZPD band: fail above it, low gain below it
+to-report handling-efficiency [ d ]
+  if d > zpd-above [ report 0 ]
+  if d < (0 - zpd-below) [ report eta-low ]
+  report 1
+end
+
+;; service with carried concepts, then feedback to the article
+to deliver-service [ r ]
+  let pf pollen-factor r
+  ifelse is-ai-agent? self
+    [ set ai-services ai-services + 1 ]
+    [ set total-services total-services + 1 ]
+  ask r [ set service-count service-count + 1 ]
+  apply-feedback r pf
+end
+
+to-report pollen-factor [ r ]
+  if prev-article = nobody [ report pi0 ]
+  if [cluster-id] of prev-article = [cluster-id] of r [ report 1 ]
+  report cross-cluster-efficiency
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; LEARNING AND FEEDBACK
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; quality <- quality + phi * skill * pi * (1 - quality)
+;; vitality <- vitality + phi * pi * (1 - vitality); AI gains also go to quality-ai
+to apply-feedback [ r pf ]
+  let s skill
+  let ai? is-ai-agent? self
+  ask r [
+    let dq mutualism-strength * s * pf * (1 - quality)
+    set quality quality + dq
+    if ai? [ set quality-ai quality-ai + dq ]
+    set vitality vitality + mutualism-strength * pf * (1 - vitality)
+  ]
+end
+
+;; adaptive foraging (discrete replicator form of Valdovinos et al. 2013)
+to update-effort [ idx g ]
+  let factor max list 0 (1 + adaptation-rate * (g - mean-gain))
+  set effort replace-item idx effort (item idx effort * factor)
+  set effort map [ x -> max list effort-min x ] effort
+  let total sum effort
+  set effort map [ x -> x / total ] effort
+  set mean-gain 0.9 * mean-gain + 0.1 * g
+end
+
+;; inside the band: skill <- skill + lambda * nu * (d + w) / (z + w) * (1 - skill),
+;; booked under the visit category
+to develop-skill [ d nu cat ]
+  if d > zpd-above or d < (0 - zpd-below) [ stop ]
+  let gain skill-growth * nu * ((d + zpd-below) / (zpd-above + zpd-below)) * (1 - skill)
+  set skill skill + gain
+  if cat = "IND"    [ set gain-ind gain-ind + gain ]
+  if cat = "ZPD-H"  [ set gain-zpd-h gain-zpd-h + gain ]
+  if cat = "ZPD-AI" [ set gain-zpd-ai gain-zpd-ai + gain ]
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; CLASSIFICATION of student visits by the source of success
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; d-ind = c - s                                      no help
+;; d-hum = c * (1 - scaffolding * quality-h) - s      human texts only
+;; d-eff = c * (1 - scaffolding * quality - ai-scaffolding * support) - s
+;; The classification only observes; the dynamics use d-eff alone.
+
+to-report classify-visit [ r d-eff ]
+  let c [complexity] of r
+  let d-ind c - skill
+  let d-hum c * (1 - scaffolding * ([quality] of r - [quality-ai] of r)) - skill
+  if d-eff > zpd-above [ report "FAIL" ]
+  if d-eff >= (0 - zpd-below) [
+    if d-ind <= zpd-above [ report "IND" ]
+    if d-hum <= zpd-above [ report "ZPD-H" ]
+    report "ZPD-AI"
+  ]
+  report ifelse-value d-hum < (0 - zpd-below) [ "EASY-OWN" ] [ "EASY-AI" ]
+end
+
+;; A pair (student, article) is interiorized when the first in-band success
+;; in the current generation of the article came with help (ZPD-H or ZPD-AI)
+;; and a later one came without help (IND).
+to track-interiorization [ r cat ]
+  if not member? cat [ "IND" "ZPD-H" "ZPD-AI" ] [ stop ]
+  let idx [art-index] of r
+  let gen [generation] of r
+  let code position cat [ "-" "IND" "ZPD-H" "ZPD-AI" ]
+  let stored item idx first-band
+  if stored < 0 or floor (stored / 10) != gen [
+    set first-band replace-item idx first-band (gen * 10 + code)
+    stop
+  ]
+  if (stored mod 10) > 1 and code = 1 [
+    set interiorized-pairs interiorized-pairs + 1
+    set interiorized-count interiorized-count + 1
+    set first-band replace-item idx first-band (gen * 10 + 1)
+  ]
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; AI PARTICIPANTS
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to ai-step
+  if random-float 1 < activity [
+    let perceived articles in-radius perception-radius
+    if not any? perceived [
+      rt random 360
+      if can-move? 1 [ fd 1 ]
+      stop
+    ]
+    let cand sort perceived
+    let target roulette cand map [ r -> [vitality] of r ] cand
+    move-to target
+    ifelse ai-role = "performer" [ visit target ] [ tutor-help target ]
+  ]
+end
+
+;; The tutor changes only the support of an article. It diagnoses the mean
+;; skill of the active students near the article (with diagnosis-noise) and
+;; moves the support towards the value that puts the effective complexity
+;; zpd-target above that skill. As skills grow, the support fades.
+to tutor-help [ r ]
+  let idx [art-index] of r
+  record-visit "tutor" idx "AI"
+  set succ-visits replace-item idx succ-visits (item idx succ-visits + 1)
+  ask r [ set visit-count visit-count + 1 ]
+  if ai-scaffolding <= 0 [ stop ]
+  let learners [ students in-radius perception-radius with [ active? ] ] of r
+  if not any? learners [ stop ]
+  update-support r (mean [skill] of learners + zpd-target + random-normal 0 diagnosis-noise)
+end
+
+;; shared by the tutor and by a student's request for help
+to update-support [ r c-target ]
+  ask r [
+    let c max list 0.01 complexity
+    let needed clip ((1 - scaffolding * quality - c-target / c) / ai-scaffolding) 0 1
+    set support clip (support + support-rate * (needed - support)) 0 1
+  ]
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; STUDENT REQUESTS
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Each student has a first-request type h (1 = task help, 0 = task
+;; completion) and effort levels on the 1..5 rubrics of the study:
+;;   x1 = mu1 + lambda * theta + help-shift * h + sigma * eps1
+;;   xk = muk + lambda * theta + gamma * (x1 - mu1) + help-carry * h + sigma * epsk,  k = 2, 3
+;;   e1 = clip(round x1, 1, 5);  e2, e3 = clip(round xk, 0, 5)
+;;   P(h = 1) = logistic(logit(help-first-share) + help-trait-link * theta)
+;; lambda = trait-strength, gamma2 = carry-requests, gamma3 = carry-revision, sigma = effort-noise.
+;; Trait: lambda > 0, gamma = 0. Switch: lambda = 0, gamma > 0.
+
+to setup-requests
+  if not student-requests? [ stop ]
+  foreach sort students [ s ->          ; sorted: the draws do not depend on ask order
+    ask s [
+      set req-theta random-normal 0 1
+      set req-h ifelse-value (random-float 1 < help-probability req-theta) [ 1 ] [ 0 ]
+      let dev1 trait-strength * req-theta + help-shift * req-h + effort-noise * random-normal 0 1
+      let x2 effort-mu2 + trait-strength * req-theta + carry-requests * dev1
+             + help-carry * req-h + effort-noise * random-normal 0 1
+      let x3 effort-mu3 + trait-strength * req-theta + carry-revision * dev1
+             + help-carry * req-h + effort-noise * random-normal 0 1
+      set req-e1 round clip (effort-mu1 + dev1) 1 5
+      set req-e2 round clip x2 0 5
+      set req-e3 round clip x3 0 5
+    ]
+  ]
+end
+
+to-report help-probability [ th ]
+  if help-first-share <= 0 [ report 0 ]
+  if help-first-share >= 1 [ report 1 ]
+  let z ln (help-first-share / (1 - help-first-share)) + help-trait-link * th
+  report 1 / (1 + exp (0 - z))
+end
+
+;; One writing session per student, at her first visit. The first request
+;; sets the policy of the session: task completion adds AI-written quality
+;; regardless of her level; task help adds support calibrated to her skill.
+;; The session has 1 + e2 AI requests and, if e3 > 0, a manual revision.
+to writing-session [ r ]
+  set session-done? true
+  set session-tick ticks
+  set req-sessions req-sessions + 1
+  ifelse req-h = 1 [ set req-helps req-helps + 1 ] [ set req-completions req-completions + 1 ]
+  repeat 1 + req-e2 [
+    ifelse req-h = 1
+      [ if ai-scaffolding > 0
+          [ update-support r (skill + zpd-target + random-normal 0 diagnosis-noise) ] ]
+      [ ask r [
+          let dq mutualism-strength * ai-skill * (1 - quality)
+          set quality quality + dq
+          set quality-ai quality-ai + dq
+          set vitality vitality + mutualism-strength * (1 - vitality) ] ]
+    set req-ai-requests req-ai-requests + 1
+  ]
+  if req-e3 > 0 [
+    let s skill
+    let w manual-weight * req-e3 / 5
+    ask r [ set quality quality + w * mutualism-strength * s * (1 - quality) ]
+    set req-manual-revisions req-manual-revisions + 1
+  ]
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; ARTICLES: regeneration, decay, renewal
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to update-articles
+  ask articles [
+    set reward reward + regeneration-rate * vitality * (reward-max - reward)
+    set vitality vitality * (1 - delta-v)
+    set quality quality * (1 - delta-q)
+    set quality-ai quality-ai * (1 - delta-q)
+    set support support * (1 - support-decay)
+    update-eff-complexity
+    set alive? vitality >= v-min
+    set size 0.8 + vitality
+  ]
+  renew-articles
+end
+
+;; eff-complexity is refreshed once per tick, so a change of quality or
+;; support acts on visits from the next tick on
+to update-eff-complexity
+  set eff-complexity max list 0 (complexity * (1 - scaffolding * quality - ai-scaffolding * support))
+end
+
+;; A faded article is rewritten by a nearby author chosen in proportion to
+;; skill (active students; AI performers too, if ai-authoring?). The author
+;; writes at the upper edge of her zone: c = skill + zpd-above + N(0, offspring-sd).
+to renew-articles
+  ask articles with [ not alive? ] [
+    if random-float 1 < renewal-rate [
+      let authors students in-radius perception-radius with [ active? ]
+      if ai-in-play? and ai-role = "performer" and ai-authoring? [
+        set authors (turtle-set authors ai-agents)
+      ]
+      if any? authors [
+        let a roulette (sort authors) map [ x -> [skill] of x ] (sort authors)
+        let new-c [skill] of a + zpd-above + random-normal 0 offspring-sd
+        renew-slot (clip new-c 0.01 0.99) a
+      ]
+    ]
+  ]
+end
+
+to renew-slot [ new-c author ]
+  let idx art-index
+  let author-type ifelse-value is-ai-agent? author [ "performer" ] [ "student" ]
+  set renewal-records lput (word ticks ":" idx ":" [who] of author ":" author-type ":"
+                                (precision complexity 4) ":" (precision new-c 4)) renewal-records
+  set complexity new-c
+  set quality 0.1
+  set quality-ai 0
+  set support 0
+  set vitality v-renew
+  set reward reward-max
+  set visit-count 0
+  set service-count 0
+  set birth-tick ticks
+  set generation generation + 1
+  update-eff-complexity
+  set alive? true
+  set size 0.8 + vitality
+  ;; a new text is new for everybody
+  ask students [
+    set familiarity replace-item idx familiarity 0
+    set effort replace-item idx effort (1 / num-articles)
+    let total sum effort
+    set effort map [ x -> x / total ] effort
+    set first-band replace-item idx first-band -1
+  ]
+  if any? ai-agents [ ask ai-agents [ set familiarity replace-item idx familiarity 0 ] ]
+  set renewal-count renewal-count + 1
+  ifelse author-type = "student"
+    [ set human-authorships human-authorships + 1 ]
+    [ set ai-authorships ai-authorships + 1 ]
+end
+
+to record-visit [ typ idx cat ]
+  set visit-records lput (word ticks ":" typ ":" who ":" idx ":" cat) visit-records
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; REPORTERS for plots and BehaviorSpace
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Reporters that iterate over agentsets run through quiet, so a plot or a
+;; metric never changes the random-number stream of a run.
+
+to-report quiet [ f ]
+  let result 0
+  with-local-randomness [ set result runresult f ]
+  report result
+end
+
+;; ---- skill and outcomes ----
+to-report mean-student-skill
+  report quiet [ -> mean [ skill ] of students ]
+end
+
+to-report student-skill-gain
+  report mean-student-skill - mean-skill-0
+end
+
+to-report fail-rate
+  report safe-div total-fails total-visits
+end
+
+to-report dropout-share
+  report quiet [ -> (count students with [ not active? ]) / count students ]
+end
+
+;; ---- who opens the zone: shares of student visits by category ----
+to-report share-of [ cat ]
+  report safe-div (item (position cat cat-names) cat-run) sum cat-run
+end
+
+to-report window-share [ cat ]
+  if empty? cat-window [ report 0 ]
+  let w reduce [ [ acc v ] -> (map + acc v) ] cat-window
+  report safe-div (item (position cat cat-names) w) sum w
+end
+
+;; ---- two levels of development ----
+;; mean over active students of the share of living articles in the band
+;; without help (independent) and with all help (assisted); zpd-width is
+;; the share reachable only with help
+to-report independent-reach
+  report quiet [ -> reach-share 1 ]
+end
+
+to-report assisted-reach
+  report quiet [ -> reach-share 2 ]
+end
+
+to-report zpd-width
+  report quiet [ -> reach-share 3 ]
+end
+
+to-report reach-share [ mode ]
+  let living articles with [ alive? ]
+  let act students with [ active? ]
+  if not any? living or not any? act [ report 0 ]
+  report mean [ (count living with [ reachable? mode myself ]) / count living ] of act
+end
+
+to-report reachable? [ mode s ]   ; article reporter
+  let d-ind complexity - [skill] of s
+  let d-eff eff-complexity - [skill] of s
+  if mode = 1 [ report in-band? d-ind ]
+  if mode = 2 [ report in-band? d-eff ]
+  report d-ind > zpd-above and in-band? d-eff
+end
+
+to-report in-band? [ d ]
+  report d >= (0 - zpd-below) and d <= zpd-above
+end
+
+;; ---- help in the texts and responsibility ----
+to-report mean-quality-h
+  report quiet [ -> mean [ quality - quality-ai ] of articles ]
+end
+
+to-report mean-quality-ai
+  report quiet [ -> mean [ quality-ai ] of articles ]
+end
+
+to-report mean-support
+  report quiet [ -> mean [ support ] of articles ]
+end
+
+to-report human-service-share
+  report safe-div total-services (total-services + ai-services)
+end
+
+to-report human-authorship-share
+  report safe-div human-authorships renewal-count
+end
+
+;; ---- student requests ----
+;; "sessions:ai-requests:completions:helps:manual-revisions"
+to-report request-counters
+  report (word req-sessions ":" req-ai-requests ":" req-completions ":"
+               req-helps ":" req-manual-revisions)
+end
+
+;; ---- tables: records separated by ";", fields by ":" ----
+;; one row per student:
+;; id:activity:active:skill0:skill:gainIND:gainZPDH:gainZPDAI:interiorized:
+;; nFAIL:nIND:nZPDH:nZPDAI:nEASYOWN:nEASYAI:theta:h:e1:e2:e3:session-tick
+to-report student-table
+  report join-records map [ s -> [ (word who ":" (precision activity 4) ":"
+      (ifelse-value active? [ 1 ] [ 0 ]) ":"
+      (precision skill-0 4) ":" (precision skill 4) ":"
+      (precision gain-ind 6) ":" (precision gain-zpd-h 6) ":" (precision gain-zpd-ai 6) ":"
+      interiorized-count ":" (join-fields cat-counts) ":"
+      (precision req-theta 3) ":" req-h ":" req-e1 ":" req-e2 ":" req-e3 ":" session-tick) ] of s ]
+    sort students
+end
+
+;; id:cluster:complexity:x:y:quality:quality-ai:vitality:generation
+to-report article-table
+  report join-records map [ r -> [ (word art-index ":" cluster-id ":"
+      (precision complexity 4) ":" (precision xcor 2) ":" (precision ycor 2) ":"
+      (precision quality 4) ":" (precision quality-ai 4) ":"
+      (precision vitality 4) ":" generation) ] of r ]
+    sort articles
+end
+
+;; weighted bipartite network "type:actor:article:count"
+;; (successful visits; for tutors all visits)
+to-report web-edgelist
+  let parts []
+  foreach (sentence sort students sort ai-agents) [ t ->
+    ask t [
+      let typ ifelse-value is-student? self [ "student" ] [ ai-role ]
+      let i 0
+      foreach succ-visits [ n ->
+        if n > 0 [ set parts lput (word typ ":" who ":" i ":" n) parts ]
+        set i i + 1
+      ]
+    ]
+  ]
+  report join-records parts
+end
+
+;; all visits in time order "tick:type:actor:article:category"
+to-report visit-sequence
+  report join-records visit-records
+end
+
+;; all renewals "tick:slot:author:author-type:old-c:new-c"
+to-report renewal-list
+  report join-records renewal-records
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; UTILITIES
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to style-article
+  set color ifelse-value alive? [ item (cluster-id mod 14) base-colors ] [ grey ]
+end
+
+to style-student
+  set color ifelse-value active? [ scale-color blue skill -0.2 1.2 ] [ grey + 2 ]
+end
+
+to-report roulette [ items weights ]
+  let total sum weights
+  if total <= 0 [ report one-of items ]
+  let x random-float total
+  let acc 0
+  let i 0
+  while [ i < length items ] [
+    set acc acc + item i weights
+    if x < acc [ report item i items ]
+    set i i + 1
+  ]
+  report last items
+end
+
+to-report random-beta [ a b ]
+  let x random-gamma a 1
+  let y random-gamma b 1
+  report x / (x + y)
+end
+
+to-report clip [ x lo hi ]
+  report max list lo (min list hi x)
+end
+
+to-report clamp-x [ x ]
+  report clip x min-pxcor max-pxcor
+end
+
+to-report clamp-y [ y ]
+  report clip y min-pycor max-pycor
+end
+
+to-report safe-div [ a b ]
+  report ifelse-value b > 0 [ a / b ] [ 0 ]
+end
+
+to-report join-fields [ xs ]
+  report reduce [ [ a b ] -> (word a ":" b) ] xs
+end
+
+to-report join-records [ parts ]
+  if empty? parts [ report "" ]
+  report reduce [ [ a b ] -> (word a ";" b) ] parts
+end
+]]></code>
+  <widgets>
+    <view x="315" wrappingAllowedX="false" y="10" frameRate="30.0" minPycor="-20" height="451" showTickCounter="true" patchSize="11.0" fontSize="10" wrappingAllowedY="false" width="451" tickCounterLabel="ticks" maxPycor="20" updateMode="1" maxPxcor="20" minPxcor="-20"></view>
+    <button x="10" y="10" height="35" disableUntilTicks="false" forever="false" kind="Observer" width="95" display="setup">setup</button>
+    <button x="110" y="10" height="35" disableUntilTicks="true" forever="true" kind="Observer" width="95" display="go">go</button>
+    <button x="210" y="10" height="35" disableUntilTicks="true" forever="false" kind="Observer" width="95" display="go-once">go</button>
+    <chooser x="10" y="55" height="60" variable="scenario" current="3" width="205" display="scenario">
+      <choice type="string" value="no AI"></choice>
+      <choice type="string" value="AI performer"></choice>
+      <choice type="string" value="AI tutor"></choice>
+      <choice type="string" value="requests: trait"></choice>
+      <choice type="string" value="requests: switch"></choice>
+      <choice type="string" value="custom"></choice>
+    </chooser>
+    <slider x="10" step="1" y="125" max="200" width="200" display="num-students" height="50" min="5" direction="Horizontal" default="61.0" variable="num-students"></slider>
+    <slider x="10" step="1" y="195" max="10" width="200" display="num-ai" height="50" min="0" direction="Horizontal" default="4.0" variable="num-ai"></slider>
+    <slider x="10" step="1" y="275" max="150" width="200" display="ai-withdraw-tick" height="50" min="0" direction="Horizontal" default="0.0" variable="ai-withdraw-tick"></slider>
+    <slider x="10" step="0.01" y="355" max="1" width="195" display="help-first-share" height="50" min="0" direction="Horizontal" default="0.12" variable="help-first-share"></slider>
+    <plot x="770" autoPlotX="true" yMax="1.0" autoPlotY="false" yAxis="share" y="5" xMin="0.0" height="180" legend="true" xMax="150.0" yMin="0.0" width="420" xAxis="ticks" display="Two levels of development">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="independent reach" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot independent-reach</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="assisted reach" color="-10899396" legend="true">
+        <setup></setup>
+        <update>plot assisted-reach</update>
+      </pen>
+    </plot>
+    <plot x="770" autoPlotX="true" yMax="1.0" autoPlotY="false" yAxis="share of visits" y="195" xMin="0.0" height="180" legend="true" xMax="150.0" yMin="0.0" width="420" xAxis="ticks" display="Who opens the zone (10-tick window)">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="IND" color="-10899396" legend="true">
+        <setup></setup>
+        <update>plot window-share "IND"</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="ZPD-H" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot window-share "ZPD-H"</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="ZPD-AI" color="-955883" legend="true">
+        <setup></setup>
+        <update>plot window-share "ZPD-AI"</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="EASY-AI" color="-8630108" legend="true">
+        <setup></setup>
+        <update>plot window-share "EASY-AI"
+</update>
+      </pen>
+    </plot>
+    <plot x="775" autoPlotX="true" yMax="1.0" autoPlotY="false" yAxis="value" y="390" xMin="0.0" height="180" legend="true" xMax="150.0" yMin="0.0" width="420" xAxis="ticks" display="Skill and help">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="skill" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot mean-student-skill</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="quality-h" color="-10899396" legend="true">
+        <setup></setup>
+        <update>plot mean-quality-h</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="quality-ai" color="-955883" legend="true">
+        <setup></setup>
+        <update>plot mean-quality-ai</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="support" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot mean-support</update>
+      </pen>
+    </plot>
+  </widgets>
+  <info><![CDATA[## WHAT IS IT?
+
+MUTUS-HAI (Mutualism in Texts and Understanding of Students, with Human-AI participants) is an agent-based model of a course wiki in which students learn from texts written by their peers and by artificial intelligence. It asks a Vygotskian question: whose help develops the learner, and whose help replaces development?
+
+Students work with the articles of the wiki. Each article has a conceptual difficulty, and a visit succeeds only when the effective difficulty of the article falls inside a band around the student's skill, the zone of proximal development (ZPD). Help lowers the effective difficulty. The model distinguishes three sources of help: the quality of texts written by humans, the quality of texts written by AI, and the temporary support of an AI tutor.
+
+For every student visit the model computes three distances: without help, with human-written text only, and with all help. The visit is then classified by the source of its success:
+
+- `IND`: the student would have succeeded alone;
+- `ZPD-H`: success was made possible by human-written texts;
+- `ZPD-AI`: success was made possible by AI;
+- `FAIL`: the article was too difficult even with help;
+- `EASY-OWN`: the article was too easy without any AI contribution;
+- `EASY-AI`: the article was made too easy by AI.
+
+This separates the level of actual development from the level of potential development. It also makes interiorization observable: a student-article pair is counted as interiorized when the first successful visit required help and a later one did not.
+
+The model has two uses. First, it compares two roles of AI in a learning community: a performer that does the work instead of the student and a tutor that does it with the student. Second, it compares two generative mechanisms of learners' effort when students address an AI assistant themselves: a stable effort propensity (trait) and a path dependence on the type of the first request (switch). The second use answers the question of which mechanism is sufficient to reproduce the effort profiles observed in a study of students writing with a generative AI assistant (61 students; 54 opened with a task-completion request and 7 with a task-help request).
+
+The model operationalises Vygotskian principles; it does not prove them. The visit categories are defined by the rules of the model, not by observing thinking.
+
+## HOW IT WORKS
+
+Each tick, every active student acts with a probability equal to her activity.
+
+1. She perceives the articles within `perception-radius`.
+2. She chooses one by roulette, with weight equal to her effort on the article times its vitality.
+3. Let d = effective complexity − skill. If d > 0.20 the visit fails; if d < −0.20 the article is too easy (low gain, no learning); otherwise the visit lies inside the band.
+4. She consumes reward (Holling type II; re-reading the same text yields less) and pays `visit-cost` in energy. A student whose energy falls below a threshold becomes dormant and recovers slowly.
+5. With probability equal to her energy she serves the article, using concepts carried from her previous successful visit. Service raises the quality and vitality of the article.
+6. She shifts her effort towards rewarding articles (adaptive foraging).
+7. Inside the band her skill grows by `skill-growth` × novelty × position in the band × (1 − skill), fastest at the upper edge. The gain is booked under the visit category.
+
+Articles regenerate reward in proportion to their vitality, and their vitality and quality decay without visits. An article whose vitality falls below a threshold may be renewed. A nearby author, chosen in proportion to skill, writes a new text at the upper edge of his or her zone.
+
+AI participants act with fixed skill and activity, never learn and never go dormant.
+
+- A performer makes a full visit. It consumes reward, raises quality by the same formula as a student (the gain is also booked as `quality-ai`), and may author a renewed article at its own skill.
+- A tutor changes only the support of an article. It diagnoses the mean skill of the active students near the article and moves the support towards the value that places the effective complexity `zpd-target` above that skill. Effective complexity is computed as `c_eff = c · (1 − 0.5 · quality − ai-scaffolding · support)`. As skills grow, the required support shrinks, so help fades; support also decays every tick.
+
+In the request scenarios there are no AI agents. Instead, each student holds one writing session with an AI assistant at her first visit, and the article of that visit plays the role of her own text. The session proceeds as follows.
+
+- The type of the first request sets the policy of the session. A task-completion request adds AI-written quality regardless of the student's level. A task-help request adds support calibrated to the student's own skill.
+- The session contains 1 + e2 AI requests and, if e3 > 0, a manual revision. The manual revision adds human-written quality in proportion to e3 / 5.
+- Effort levels are integers on the 1 to 5 rubrics of the study (e2 and e3 may be 0) and are generated at setup.
+
+```
+x1 = mu1 + lambda·theta + help-shift·h + sigma·eps1
+xk = muk + lambda·theta + gammak·(x1 − mu1) + help-carry·h + sigma·epsk,   k = 2, 3
+P(h = 1) = logistic(logit(help-first-share) + help-trait-link·theta)
+```
+
+Here theta is a latent propensity, h = 1 for a task-help first request, lambda = `trait-strength`, gamma2 = `carry-requests`, gamma3 = `carry-revision` and sigma = `effort-noise`.
+
+- Trait mechanism: lambda > 0 and gamma2 = gamma3 = 0. A stable propensity drives all three effort levels and the choice of the first request.
+- Switch mechanism: lambda = 0 and gamma2, gamma3 of either sign. The first request and its effort set the course of the later effort. A negative `carry-requests` means that a weak first request is followed by compensating additional requests; a positive `carry-revision` means that a weak first request is followed by little manual revision.
+
+The parameters of the two request scenarios were calibrated to the effort profiles of the study (the distribution of first-request effort, the shares of the profiles and the shares conditional on first-request effort); the calibration targets and the sufficiency criterion are given in the ODD supplement.
+
+The two mechanisms differ in a testable statistic: the partial correlation of e2 and e3 given e1. It is clearly positive under the trait mechanism and weak, or negative, under the switch mechanism.
+
+Imposed assumptions:
+
+- The tutor knows the students' skills up to `diagnosis-noise`.
+- AI skill and activity are fixed.
+- The AI is an idealised policy and not a language model. Its help is expressed only in `quality-ai` and `support`.
+- The number of additional requests equals the effort level e2.
+- A successful visit is a construction of the model, not proven learning.
+
+## HOW TO USE IT
+
+Choose a scenario, set the sliders, press `setup`, then `go`. A run lasts 150 ticks (one semester) and stops by itself.
+
+- `scenario`:
+  - `no AI`: students and articles only, the wiki world of MUTUS v1.0.
+  - `AI performer`: `num-ai` performers.
+  - `AI tutor`: `num-ai` tutors.
+  - `requests: trait`: writing sessions; effort follows a stable propensity.
+  - `requests: switch`: writing sessions; effort follows the first request.
+  - `custom`: uses the parameter values as they are (see below).
+- `num-students`: the size of the study group (61 in the empirical study).
+- `num-ai`: the number of AI participants in the AI scenarios.
+- `ai-withdraw-tick`: the tick at which AI participants stop acting (0 = never). Support then fades and AI-written quality decays by the general rules.
+- `help-first-share`: the share of students whose first request is task help (0.115 = 7/61 in the study).
+
+All other parameters are global variables declared in the Code tab. Their default values are set in `load-defaults` and the scenario presets in `apply-scenario`. Every scenario except `custom` starts from the defaults, so a run does not depend on what was run before.
+
+In the view, articles are squares coloured by topic cluster (grey when faded) and sized by vitality. Students are persons shaded blue by skill (light grey when dormant). AI participants are circles: orange for performers, cyan for tutors.
+
+Plots:
+
+- Two levels of development: `independent-reach` and `assisted-reach`, the mean share of living articles that a student can work with alone and with all help. The gap between the lines is the width of the zone of proximal development.
+- Who opens the zone: the shares of `IND`, `ZPD-H`, `ZPD-AI` and `EASY-AI` visits in a 10-tick sliding window.
+- Skill and help: mean student skill, human-written and AI-written quality, and mean tutor support.
+
+Experiments. All results are collected with BehaviorSpace reporters; the model writes no files and uses no extensions, so it runs in NetLogo Web. In BehaviorSpace the random seed equals the run number, so every table is reproducible.
+
+- Scalar reporters:
+  - `mean-student-skill` and `student-skill-gain`;
+  - `fail-rate` and `dropout-share`;
+  - `share-of "IND"` (and the other categories);
+  - `interiorized-pairs`;
+  - `independent-reach`, `assisted-reach` and `zpd-width`;
+  - `mean-quality-h`, `mean-quality-ai` and `mean-support`;
+  - `human-service-share` and `human-authorship-share`;
+  - `request-counters`.
+- Table reporters (records separated by ";", fields by ":"):
+  - `student-table`: one row per student, with skill, gains by category, visit counts by category, interiorized pairs and the request variables theta, h, e1, e2, e3;
+  - `article-table`;
+  - `web-edgelist`: the typed bipartite visit network;
+  - `visit-sequence`: all visits with their categories;
+  - `renewal-list`.
+
+A parameter without a widget can be varied in BehaviorSpace when `scenario` is `custom`: list it under "Vary variables" like a widget. Parameters that are not listed keep their current values: the defaults when the model has just been opened, otherwise the values left by the last scenario; write `load-defaults` in "Pre experiment commands" to start from the defaults. One caveat: under `custom`, a listed parameter set to exactly 0 receives its default value if that default is not zero. The mechanism parameters of the request module (`trait-strength`, `carry-requests`, `carry-revision`, `help-trait-link`, `help-shift`, `help-carry`) default to 0, so their sweeps may safely start at 0.
+
+## THINGS TO NOTICE
+
+- Without AI, the gap between assisted and independent reach comes from the texts of the community alone, and it moves as skills grow.
+- With tutors, the gap widens while support is high and narrows as support fades. The `ZPD-AI` share rises first and then gives way to `IND`.
+- With performers, quality grows fast, but more articles become too easy (`EASY-AI`) and the human share of authorship falls.
+- After `ai-withdraw-tick`, compare failures and independent reach: does the group remain successful where the AI helped?
+- In the request scenarios, compare the effort tables of the two mechanisms. Both may reproduce the marginal distributions; they differ in how e2 and e3 depend on e1 and on each other once e1 is known.
+
+## THINGS TO TRY
+
+- Compare the two AI roles at the same `num-ai`: skill gain, the `EASY-AI` share and interiorized pairs.
+- Set `ai-withdraw-tick` to 75 with tutors and with performers.
+- Vary the dose: `num-ai` = 0, 2, 4, 6, 8 for each role.
+- Under `custom`, vary `zpd-target` (0 to 0.20) and `diagnosis-noise` with tutors. The effect of the target is expected to be non-monotone.
+- Under `custom`, sweep `trait-strength` against `carry-requests` and `carry-revision` with `student-requests?` set to true, to map the region in which each mechanism reproduces the observed effort profiles.
+
+## EXTENDING THE MODEL
+
+- Both AI roles in one run.
+- Support attached to a student-article pair rather than to the article.
+- Several writing sessions per student, with effort updated between sessions.
+- Trust in AI and a shared mental model, as in STiMUS-HAI.
+- Calibration against the edit histories of real course wikis.
+
+## NETLOGO FEATURES
+
+- Three breeds (`articles`, `students` and `ai-agents`); students and AI performers share one visit procedure through common turtle variables.
+- The bipartite visit network is accumulated in lists and reported as strings rather than links.
+- The interface holds only five controls. All other parameters are globals set in code, and `setup` avoids `clear-all` so that values assigned by BehaviorSpace survive.
+- Reporters that iterate over agentsets run inside `with-local-randomness`, so plots and metrics never change the course of a run.
+- Students are created before AI participants, so the initial state of the students does not depend on `num-ai`.
+
+## RELATED MODELS
+
+- MUTUS v1.0, the parent model (CoMSES Computational Model Library): Patarakin, Y. (2026). MUTUS (Mutualism in Texts and Understanding of Students), Version 1.0.0. https://doi.org/10.25937/0k5b-0p21
+- STiMUS and STiMUS-HAI: stigmergic-mutualistic models of teamwork on shared digital artefacts.
+- Piaget-Vygotsky Game (Abrahamson and Wilensky), NetLogo Models Library.
+
+## CREDITS AND REFERENCES
+
+Author: Yevgeny Patarakin (Institute of Education, HSE University; Institute of Digital Education, Moscow City University).
+
+Full description: the ODD protocol of MUTUS-HAI (Grimm et al. 2020).
+
+- Grimm, V., et al. (2020). The ODD protocol for describing agent-based and other simulation models: A second update. JASSS, 23(2), 7. https://www.jasss.org/23/2/7.html
+- St-Onge, J., et al. (2022). Socio-semantic networks as mutualistic networks. Scientific Reports, 12, 1889. https://www.ncbi.nlm.nih.gov/pmc/articles/PMC8813919/
+- Valdovinos, F. S., et al. (2013). Adaptive foraging allows the maintenance of biodiversity of pollination networks. Oikos, 122, 907-917.
+- van de Pol, J., Volman, M., and Beishuizen, J. (2010). Scaffolding in teacher-student interaction: A decade of research. Educational Psychology Review, 22, 271-296. https://doi.org/10.1007/s10648-010-9127-6
+- Vygotsky, L. S. (1978). Mind in Society. Harvard University Press.
+- Wilensky, U. (1999). NetLogo. Center for Connected Learning and Computer-Based Modeling, Northwestern University. https://ccl.northwestern.edu/netlogo/
+- Wood, D., Bruner, J. S., and Ross, G. (1976). The role of tutoring in problem solving. Journal of Child Psychology and Psychiatry, 17(2), 89-100. https://doi.org/10.1111/j.1469-7610.1976.tb00381.x
+]]></info>
+  <turtleShapes>
+    <shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"></point>
+        <point x="40" y="250"></point>
+        <point x="150" y="205"></point>
+        <point x="260" y="250"></point>
+      </polygon>
+    </shape>
+    <shape name="airplane" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="135" y="15"></point>
+        <point x="120" y="60"></point>
+        <point x="120" y="105"></point>
+        <point x="15" y="165"></point>
+        <point x="15" y="195"></point>
+        <point x="120" y="180"></point>
+        <point x="135" y="240"></point>
+        <point x="105" y="270"></point>
+        <point x="120" y="285"></point>
+        <point x="150" y="270"></point>
+        <point x="180" y="285"></point>
+        <point x="210" y="270"></point>
+        <point x="165" y="240"></point>
+        <point x="180" y="180"></point>
+        <point x="285" y="195"></point>
+        <point x="285" y="165"></point>
+        <point x="180" y="105"></point>
+        <point x="180" y="60"></point>
+        <point x="165" y="15"></point>
+      </polygon>
+    </shape>
+    <shape name="arrow" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="0" y="150"></point>
+        <point x="105" y="150"></point>
+        <point x="105" y="293"></point>
+        <point x="195" y="293"></point>
+        <point x="195" y="150"></point>
+        <point x="300" y="150"></point>
+      </polygon>
+    </shape>
+    <shape name="binding site" rotatable="true" editableColorIndex="6">
+      <rectangle endX="75" startY="150" marked="true" color="751909887" endY="180" startX="0" filled="true"></rectangle>
+      <rectangle endX="180" startY="150" marked="true" color="751909887" endY="180" startX="120" filled="true"></rectangle>
+      <rectangle endX="300" startY="150" marked="true" color="751909887" endY="180" startX="225" filled="true"></rectangle>
+      <rectangle endX="300" startY="180" marked="true" color="751909887" endY="195" startX="0" filled="true"></rectangle>
+    </shape>
+    <shape name="box" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="285"></point>
+        <point x="285" y="225"></point>
+        <point x="285" y="75"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="135"></point>
+        <point x="15" y="75"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="75"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="75"></point>
+        <point x="15" y="225"></point>
+        <point x="150" y="285"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <line endX="150" startY="285" marked="false" color="255" endY="135" startX="150"></line>
+      <line endX="15" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+      <line endX="285" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+    </shape>
+    <shape name="butterfly" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="209" y="199"></point>
+        <point x="225" y="225"></point>
+        <point x="225" y="255"></point>
+        <point x="195" y="270"></point>
+        <point x="165" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="89" y="198"></point>
+        <point x="75" y="225"></point>
+        <point x="75" y="255"></point>
+        <point x="105" y="270"></point>
+        <point x="135" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="139" y="148"></point>
+        <point x="100" y="105"></point>
+        <point x="55" y="90"></point>
+        <point x="25" y="90"></point>
+        <point x="10" y="105"></point>
+        <point x="10" y="135"></point>
+        <point x="25" y="180"></point>
+        <point x="40" y="195"></point>
+        <point x="85" y="194"></point>
+        <point x="139" y="163"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="162" y="150"></point>
+        <point x="200" y="105"></point>
+        <point x="245" y="90"></point>
+        <point x="275" y="90"></point>
+        <point x="290" y="105"></point>
+        <point x="290" y="135"></point>
+        <point x="275" y="180"></point>
+        <point x="260" y="195"></point>
+        <point x="215" y="195"></point>
+        <point x="162" y="165"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="135" y="225"></point>
+        <point x="120" y="150"></point>
+        <point x="135" y="120"></point>
+        <point x="150" y="105"></point>
+        <point x="165" y="120"></point>
+        <point x="180" y="150"></point>
+        <point x="165" y="225"></point>
+      </polygon>
+      <circle x="135" y="90" marked="false" color="255" diameter="30" filled="true"></circle>
+      <line endX="195" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+      <line endX="105" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+    </shape>
+    <shape name="car" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="300" y="180"></point>
+        <point x="279" y="164"></point>
+        <point x="261" y="144"></point>
+        <point x="240" y="135"></point>
+        <point x="226" y="132"></point>
+        <point x="213" y="106"></point>
+        <point x="203" y="84"></point>
+        <point x="185" y="63"></point>
+        <point x="159" y="50"></point>
+        <point x="135" y="50"></point>
+        <point x="75" y="60"></point>
+        <point x="0" y="150"></point>
+        <point x="0" y="165"></point>
+        <point x="0" y="225"></point>
+        <point x="300" y="225"></point>
+        <point x="300" y="180"></point>
+      </polygon>
+      <circle x="180" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <circle x="30" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="162" y="80"></point>
+        <point x="132" y="78"></point>
+        <point x="134" y="135"></point>
+        <point x="209" y="135"></point>
+        <point x="194" y="105"></point>
+        <point x="189" y="96"></point>
+        <point x="180" y="89"></point>
+      </polygon>
+      <circle x="47" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+      <circle x="195" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+    </shape>
+    <shape name="circle" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="circle 2" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+    </shape>
+    <shape name="cow" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="200" y="193"></point>
+        <point x="197" y="249"></point>
+        <point x="179" y="249"></point>
+        <point x="177" y="196"></point>
+        <point x="166" y="187"></point>
+        <point x="140" y="189"></point>
+        <point x="93" y="191"></point>
+        <point x="78" y="179"></point>
+        <point x="72" y="211"></point>
+        <point x="49" y="209"></point>
+        <point x="48" y="181"></point>
+        <point x="37" y="149"></point>
+        <point x="25" y="120"></point>
+        <point x="25" y="89"></point>
+        <point x="45" y="72"></point>
+        <point x="103" y="84"></point>
+        <point x="179" y="75"></point>
+        <point x="198" y="76"></point>
+        <point x="252" y="64"></point>
+        <point x="272" y="81"></point>
+        <point x="293" y="103"></point>
+        <point x="285" y="121"></point>
+        <point x="255" y="121"></point>
+        <point x="242" y="118"></point>
+        <point x="224" y="167"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="73" y="210"></point>
+        <point x="86" y="251"></point>
+        <point x="62" y="249"></point>
+        <point x="48" y="208"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="25" y="114"></point>
+        <point x="16" y="195"></point>
+        <point x="9" y="204"></point>
+        <point x="23" y="213"></point>
+        <point x="25" y="200"></point>
+        <point x="39" y="123"></point>
+      </polygon>
+    </shape>
+    <shape name="cylinder" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="dna 1" rotatable="false" editableColorIndex="15">
+      <rectangle endX="60" startY="150" marked="false" color="1504722175" endY="173" startX="0" filled="true"></rectangle>
+      <rectangle endX="0" startY="196" marked="false" color="878553599" endY="176" startX="60" filled="true"></rectangle>
+      <rectangle endX="298" startY="150" marked="false" color="878553599" endY="173" startX="238" filled="true"></rectangle>
+      <rectangle endX="60" startY="172" marked="false" color="1422181631" endY="195" startX="0" filled="true"></rectangle>
+      <rectangle endX="121" startY="150" marked="false" color="496990463" endY="173" startX="61" filled="true"></rectangle>
+      <rectangle endX="121" startY="172" marked="false" color="878553599" endY="195" startX="61" filled="true"></rectangle>
+      <rectangle endX="182" startY="150" marked="false" color="878553599" endY="173" startX="122" filled="true"></rectangle>
+      <rectangle endX="182" startY="172" marked="false" color="496990463" endY="195" startX="122" filled="true"></rectangle>
+      <rectangle endX="241" startY="172" marked="false" color="1504722175" endY="195" startX="181" filled="true"></rectangle>
+      <rectangle endX="302" startY="172" marked="false" color="496990463" endY="195" startX="242" filled="true"></rectangle>
+      <rectangle endX="240" startY="150" marked="false" color="1422181631" endY="173" startX="180" filled="true"></rectangle>
+    </shape>
+    <shape name="dna 2" rotatable="false" editableColorIndex="15">
+      <rectangle endX="60" startY="150" marked="false" color="1422181631" endY="173" startX="0" filled="true"></rectangle>
+      <rectangle endX="0" startY="196" marked="false" color="878553599" endY="176" startX="60" filled="true"></rectangle>
+      <rectangle endX="298" startY="150" marked="false" color="878553599" endY="173" startX="238" filled="true"></rectangle>
+      <rectangle endX="60" startY="172" marked="false" color="1504722175" endY="195" startX="0" filled="true"></rectangle>
+      <rectangle endX="121" startY="150" marked="false" color="1422181631" endY="173" startX="61" filled="true"></rectangle>
+      <rectangle endX="121" startY="172" marked="false" color="1504722175" endY="195" startX="61" filled="true"></rectangle>
+      <rectangle endX="182" startY="150" marked="false" color="1504722175" endY="173" startX="122" filled="true"></rectangle>
+      <rectangle endX="182" startY="172" marked="false" color="878553599" endY="195" startX="122" filled="true"></rectangle>
+      <rectangle endX="241" startY="172" marked="false" color="1504722175" endY="195" startX="181" filled="true"></rectangle>
+      <rectangle endX="302" startY="172" marked="false" color="496990463" endY="195" startX="242" filled="true"></rectangle>
+      <rectangle endX="240" startY="150" marked="false" color="1422181631" endY="173" startX="180" filled="true"></rectangle>
+    </shape>
+    <shape name="dna 3" rotatable="false" editableColorIndex="15">
+      <rectangle endX="300" startY="150" marked="false" color="1422181631" endY="173" startX="240" filled="true"></rectangle>
+      <rectangle endX="240" startY="196" marked="false" color="878553599" endY="176" startX="300" filled="true"></rectangle>
+      <rectangle endX="59" startY="150" marked="false" color="878553599" endY="173" startX="-1" filled="true"></rectangle>
+      <rectangle endX="300" startY="172" marked="false" color="1504722175" endY="195" startX="240" filled="true"></rectangle>
+      <rectangle endX="239" startY="150" marked="false" color="1422181631" endY="173" startX="179" filled="true"></rectangle>
+      <rectangle endX="239" startY="172" marked="false" color="1504722175" endY="195" startX="179" filled="true"></rectangle>
+      <rectangle endX="178" startY="150" marked="false" color="1504722175" endY="173" startX="118" filled="true"></rectangle>
+      <rectangle endX="178" startY="172" marked="false" color="878553599" endY="195" startX="118" filled="true"></rectangle>
+      <rectangle endX="119" startY="172" marked="false" color="1504722175" endY="195" startX="59" filled="true"></rectangle>
+      <rectangle endX="58" startY="172" marked="false" color="496990463" endY="195" startX="-2" filled="true"></rectangle>
+      <rectangle endX="120" startY="150" marked="false" color="1422181631" endY="173" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="dna 4" rotatable="false" editableColorIndex="15">
+      <rectangle endX="300" startY="150" marked="false" color="1504722175" endY="173" startX="240" filled="true"></rectangle>
+      <rectangle endX="240" startY="196" marked="false" color="878553599" endY="176" startX="300" filled="true"></rectangle>
+      <rectangle endX="59" startY="150" marked="false" color="878553599" endY="173" startX="-1" filled="true"></rectangle>
+      <rectangle endX="300" startY="172" marked="false" color="1422181631" endY="195" startX="240" filled="true"></rectangle>
+      <rectangle endX="239" startY="150" marked="false" color="496990463" endY="173" startX="179" filled="true"></rectangle>
+      <rectangle endX="239" startY="172" marked="false" color="878553599" endY="195" startX="179" filled="true"></rectangle>
+      <rectangle endX="178" startY="150" marked="false" color="878553599" endY="173" startX="118" filled="true"></rectangle>
+      <rectangle endX="178" startY="172" marked="false" color="496990463" endY="195" startX="118" filled="true"></rectangle>
+      <rectangle endX="119" startY="172" marked="false" color="1504722175" endY="195" startX="59" filled="true"></rectangle>
+      <rectangle endX="58" startY="172" marked="false" color="496990463" endY="195" startX="-2" filled="true"></rectangle>
+      <rectangle endX="120" startY="150" marked="false" color="1422181631" endY="173" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="dot" rotatable="false" editableColorIndex="0">
+      <circle x="90" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+    </shape>
+    <shape name="face happy" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="90" y="239"></point>
+        <point x="62" y="213"></point>
+        <point x="47" y="191"></point>
+        <point x="67" y="179"></point>
+        <point x="90" y="203"></point>
+        <point x="109" y="218"></point>
+        <point x="150" y="225"></point>
+        <point x="192" y="218"></point>
+        <point x="210" y="203"></point>
+        <point x="227" y="181"></point>
+        <point x="251" y="194"></point>
+        <point x="236" y="217"></point>
+        <point x="212" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="face neutral" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="7" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <rectangle endX="240" startY="195" marked="false" color="255" endY="225" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="face sad" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="168"></point>
+        <point x="90" y="184"></point>
+        <point x="62" y="210"></point>
+        <point x="47" y="232"></point>
+        <point x="67" y="244"></point>
+        <point x="90" y="220"></point>
+        <point x="109" y="205"></point>
+        <point x="150" y="198"></point>
+        <point x="192" y="205"></point>
+        <point x="210" y="220"></point>
+        <point x="227" y="242"></point>
+        <point x="251" y="229"></point>
+        <point x="236" y="206"></point>
+        <point x="212" y="183"></point>
+      </polygon>
+    </shape>
+    <shape name="fish" rotatable="false" editableColorIndex="0">
+      <polygon color="-1" filled="true" marked="false">
+        <point x="44" y="131"></point>
+        <point x="21" y="87"></point>
+        <point x="15" y="86"></point>
+        <point x="0" y="120"></point>
+        <point x="15" y="150"></point>
+        <point x="0" y="180"></point>
+        <point x="13" y="214"></point>
+        <point x="20" y="212"></point>
+        <point x="45" y="166"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="135" y="195"></point>
+        <point x="119" y="235"></point>
+        <point x="95" y="218"></point>
+        <point x="76" y="210"></point>
+        <point x="46" y="204"></point>
+        <point x="60" y="165"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="75" y="45"></point>
+        <point x="83" y="77"></point>
+        <point x="71" y="103"></point>
+        <point x="86" y="114"></point>
+        <point x="166" y="78"></point>
+        <point x="135" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="136"></point>
+        <point x="151" y="77"></point>
+        <point x="226" y="81"></point>
+        <point x="280" y="119"></point>
+        <point x="292" y="146"></point>
+        <point x="292" y="160"></point>
+        <point x="287" y="170"></point>
+        <point x="270" y="195"></point>
+        <point x="195" y="210"></point>
+        <point x="151" y="212"></point>
+        <point x="30" y="166"></point>
+      </polygon>
+      <circle x="215" y="106" marked="false" color="255" diameter="30" filled="true"></circle>
+    </shape>
+    <shape name="flag" rotatable="false" editableColorIndex="0">
+      <rectangle endX="75" startY="15" marked="true" color="-1920102913" endY="300" startX="60" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="90" y="150"></point>
+        <point x="270" y="90"></point>
+        <point x="90" y="30"></point>
+      </polygon>
+      <line endX="90" startY="135" marked="true" color="-1920102913" endY="135" startX="75"></line>
+      <line endX="90" startY="45" marked="true" color="-1920102913" endY="45" startX="75"></line>
+    </shape>
+    <shape name="house" rotatable="false" editableColorIndex="0">
+      <rectangle endX="255" startY="120" marked="true" color="-1920102913" endY="285" startX="45" filled="true"></rectangle>
+      <rectangle endX="180" startY="210" marked="false" color="255" endY="285" startX="120" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="120"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+      <line endX="270" startY="120" marked="false" color="255" endY="120" startX="30"></line>
+    </shape>
+    <shape name="leaf" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="210"></point>
+        <point x="135" y="195"></point>
+        <point x="120" y="210"></point>
+        <point x="60" y="210"></point>
+        <point x="30" y="195"></point>
+        <point x="60" y="180"></point>
+        <point x="60" y="165"></point>
+        <point x="15" y="135"></point>
+        <point x="30" y="120"></point>
+        <point x="15" y="105"></point>
+        <point x="40" y="104"></point>
+        <point x="45" y="90"></point>
+        <point x="60" y="90"></point>
+        <point x="90" y="105"></point>
+        <point x="105" y="120"></point>
+        <point x="120" y="120"></point>
+        <point x="105" y="60"></point>
+        <point x="120" y="60"></point>
+        <point x="135" y="30"></point>
+        <point x="150" y="15"></point>
+        <point x="165" y="30"></point>
+        <point x="180" y="60"></point>
+        <point x="195" y="60"></point>
+        <point x="180" y="120"></point>
+        <point x="195" y="120"></point>
+        <point x="210" y="105"></point>
+        <point x="240" y="90"></point>
+        <point x="255" y="90"></point>
+        <point x="263" y="104"></point>
+        <point x="285" y="105"></point>
+        <point x="270" y="120"></point>
+        <point x="285" y="135"></point>
+        <point x="240" y="165"></point>
+        <point x="240" y="180"></point>
+        <point x="270" y="195"></point>
+        <point x="240" y="210"></point>
+        <point x="180" y="210"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="195"></point>
+        <point x="135" y="240"></point>
+        <point x="120" y="255"></point>
+        <point x="105" y="255"></point>
+        <point x="105" y="285"></point>
+        <point x="135" y="285"></point>
+        <point x="165" y="240"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+    </shape>
+    <shape name="line" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="300" startX="150"></line>
+    </shape>
+    <shape name="line half" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="150" startX="150"></line>
+    </shape>
+    <shape name="mrna" rotatable="true" editableColorIndex="2">
+      <circle x="219" y="114" marked="true" color="-244705793" diameter="42" filled="true"></circle>
+      <circle x="189" y="129" marked="true" color="-244705793" diameter="42" filled="true"></circle>
+      <circle x="159" y="114" marked="true" color="-244705793" diameter="42" filled="true"></circle>
+      <circle x="39" y="114" marked="true" color="-244705793" diameter="42" filled="true"></circle>
+      <circle x="69" y="129" marked="true" color="-244705793" diameter="42" filled="true"></circle>
+      <circle x="98" y="144" marked="true" color="-244705793" diameter="42" filled="true"></circle>
+      <circle x="129" y="129" marked="true" color="-244705793" diameter="42" filled="true"></circle>
+      <circle x="99" y="145" marked="false" color="255" diameter="40" filled="false"></circle>
+      <circle x="220" y="115" marked="false" color="255" diameter="40" filled="false"></circle>
+      <circle x="189" y="132" marked="false" color="255" diameter="40" filled="false"></circle>
+      <circle x="160" y="114" marked="false" color="255" diameter="40" filled="false"></circle>
+      <circle x="129" y="131" marked="false" color="255" diameter="40" filled="false"></circle>
+      <circle x="70" y="131" marked="false" color="255" diameter="40" filled="false"></circle>
+      <circle x="39" y="114" marked="false" color="255" diameter="40" filled="false"></circle>
+    </shape>
+    <shape name="pentagon" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="15"></point>
+        <point x="15" y="120"></point>
+        <point x="60" y="285"></point>
+        <point x="240" y="285"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+    </shape>
+    <shape name="person" rotatable="false" editableColorIndex="0">
+      <circle x="110" y="5" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="120" y="195"></point>
+        <point x="90" y="285"></point>
+        <point x="105" y="300"></point>
+        <point x="135" y="300"></point>
+        <point x="150" y="225"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="300"></point>
+        <point x="210" y="285"></point>
+        <point x="180" y="195"></point>
+        <point x="195" y="90"></point>
+      </polygon>
+      <rectangle endX="172" startY="79" marked="true" color="-1920102913" endY="94" startX="127" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="90"></point>
+        <point x="240" y="150"></point>
+        <point x="225" y="180"></point>
+        <point x="165" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="60" y="150"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="105"></point>
+      </polygon>
+    </shape>
+    <shape name="plant" rotatable="false" editableColorIndex="0">
+      <rectangle endX="165" startY="90" marked="true" color="-1920102913" endY="300" startX="135" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="255"></point>
+        <point x="90" y="210"></point>
+        <point x="45" y="195"></point>
+        <point x="75" y="255"></point>
+        <point x="135" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="255"></point>
+        <point x="210" y="210"></point>
+        <point x="255" y="195"></point>
+        <point x="225" y="255"></point>
+        <point x="165" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="180"></point>
+        <point x="90" y="135"></point>
+        <point x="45" y="120"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="180"></point>
+        <point x="165" y="210"></point>
+        <point x="225" y="180"></point>
+        <point x="255" y="120"></point>
+        <point x="210" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="105"></point>
+        <point x="90" y="60"></point>
+        <point x="45" y="45"></point>
+        <point x="75" y="105"></point>
+        <point x="135" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="105"></point>
+        <point x="165" y="135"></point>
+        <point x="225" y="105"></point>
+        <point x="255" y="45"></point>
+        <point x="210" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="90"></point>
+        <point x="120" y="45"></point>
+        <point x="150" y="15"></point>
+        <point x="180" y="45"></point>
+        <point x="165" y="90"></point>
+      </polygon>
+    </shape>
+    <shape name="sheep" rotatable="false" editableColorIndex="15">
+      <circle x="203" y="65" marked="true" color="-1" diameter="88" filled="true"></circle>
+      <circle x="70" y="65" marked="true" color="-1" diameter="162" filled="true"></circle>
+      <circle x="150" y="105" marked="true" color="-1" diameter="120" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="218" y="120"></point>
+        <point x="240" y="165"></point>
+        <point x="255" y="165"></point>
+        <point x="278" y="120"></point>
+      </polygon>
+      <circle x="214" y="72" marked="false" color="-1920102913" diameter="67" filled="true"></circle>
+      <rectangle endX="179" startY="223" marked="true" color="-1" endY="298" startX="164" filled="true"></rectangle>
+      <polygon color="-1" filled="true" marked="true">
+        <point x="45" y="285"></point>
+        <point x="30" y="285"></point>
+        <point x="30" y="240"></point>
+        <point x="15" y="195"></point>
+        <point x="45" y="210"></point>
+      </polygon>
+      <circle x="3" y="83" marked="true" color="-1" diameter="150" filled="true"></circle>
+      <rectangle endX="80" startY="221" marked="true" color="-1" endY="296" startX="65" filled="true"></rectangle>
+      <polygon color="-1" filled="true" marked="true">
+        <point x="195" y="285"></point>
+        <point x="210" y="285"></point>
+        <point x="210" y="240"></point>
+        <point x="240" y="210"></point>
+        <point x="195" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="276" y="85"></point>
+        <point x="285" y="105"></point>
+        <point x="302" y="99"></point>
+        <point x="294" y="83"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="219" y="85"></point>
+        <point x="210" y="105"></point>
+        <point x="193" y="99"></point>
+        <point x="201" y="83"></point>
+      </polygon>
+    </shape>
+    <shape name="signal" rotatable="false" editableColorIndex="6">
+      <circle x="30" y="60" marked="true" color="751909887" diameter="240" filled="true"></circle>
+      <rectangle endX="180" startY="150" marked="true" color="751909887" endY="180" startX="120" filled="true"></rectangle>
+      <rectangle endX="270" startY="45" marked="false" color="496990463" endY="150" startX="30" filled="true"></rectangle>
+      <rectangle endX="120" startY="150" marked="false" color="496990463" endY="180" startX="75" filled="true"></rectangle>
+      <rectangle endX="225" startY="150" marked="false" color="496990463" endY="180" startX="180" filled="true"></rectangle>
+    </shape>
+    <shape name="square" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+    </shape>
+    <shape name="square 2" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+      <rectangle endX="240" startY="60" marked="false" color="255" endY="240" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="star" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="151" y="1"></point>
+        <point x="185" y="108"></point>
+        <point x="298" y="108"></point>
+        <point x="207" y="175"></point>
+        <point x="242" y="282"></point>
+        <point x="151" y="216"></point>
+        <point x="59" y="282"></point>
+        <point x="94" y="175"></point>
+        <point x="3" y="108"></point>
+        <point x="116" y="108"></point>
+      </polygon>
+    </shape>
+    <shape name="target" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <circle x="60" y="60" marked="true" color="-1920102913" diameter="180" filled="true"></circle>
+      <circle x="90" y="90" marked="false" color="255" diameter="120" filled="true"></circle>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+    </shape>
+    <shape name="transcription factor" rotatable="true" editableColorIndex="8">
+      <rectangle endX="120" startY="150" marked="true" color="1422181631" endY="180" startX="75" filled="true"></rectangle>
+      <rectangle endX="225" startY="150" marked="true" color="1422181631" endY="180" startX="180" filled="true"></rectangle>
+      <rectangle endX="225" startY="105" marked="true" color="1422181631" endY="150" startX="75" filled="true"></rectangle>
+      <circle x="88" y="13" marked="true" color="1422181631" diameter="124" filled="true"></circle>
+      <rectangle endX="120" startY="165" marked="false" color="255" endY="180" startX="75" filled="true"></rectangle>
+      <rectangle endX="225" startY="165" marked="false" color="255" endY="180" startX="180" filled="true"></rectangle>
+    </shape>
+    <shape name="transcription factor bound" rotatable="true" editableColorIndex="8">
+      <rectangle endX="120" startY="150" marked="false" color="255" endY="180" startX="75" filled="true"></rectangle>
+      <rectangle endX="225" startY="150" marked="false" color="255" endY="180" startX="180" filled="true"></rectangle>
+      <circle x="105" y="60" marked="true" color="1422181631" diameter="90" filled="true"></circle>
+      <rectangle endX="225" startY="120" marked="true" color="1422181631" endY="150" startX="75" filled="true"></rectangle>
+    </shape>
+    <shape name="transcription factor signal bound" rotatable="false" editableColorIndex="8">
+      <rectangle endX="120" startY="150" marked="false" color="255" endY="180" startX="75" filled="true"></rectangle>
+      <rectangle endX="225" startY="150" marked="false" color="255" endY="180" startX="180" filled="true"></rectangle>
+      <rectangle endX="210" startY="105" marked="true" color="1422181631" endY="150" startX="90" filled="true"></rectangle>
+      <circle x="129" y="84" marked="true" color="1422181631" diameter="42" filled="true"></circle>
+    </shape>
+    <shape name="tree" rotatable="false" editableColorIndex="0">
+      <circle x="118" y="3" marked="true" color="-1920102913" diameter="94" filled="true"></circle>
+      <rectangle endX="180" startY="195" marked="false" color="-1653716737" endY="300" startX="120" filled="true"></rectangle>
+      <circle x="65" y="21" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="116" y="41" marked="true" color="-1920102913" diameter="127" filled="true"></circle>
+      <circle x="45" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+      <circle x="104" y="74" marked="true" color="-1920102913" diameter="152" filled="true"></circle>
+    </shape>
+    <shape name="triangle" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+    </shape>
+    <shape name="triangle 2" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="151" y="99"></point>
+        <point x="225" y="223"></point>
+        <point x="75" y="224"></point>
+      </polygon>
+    </shape>
+    <shape name="truck" rotatable="false" editableColorIndex="0">
+      <rectangle endX="195" startY="45" marked="true" color="-1920102913" endY="187" startX="4" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="296" y="193"></point>
+        <point x="296" y="150"></point>
+        <point x="259" y="134"></point>
+        <point x="244" y="104"></point>
+        <point x="208" y="104"></point>
+        <point x="207" y="194"></point>
+      </polygon>
+      <rectangle endX="195" startY="60" marked="false" color="-1" endY="105" startX="195" filled="true"></rectangle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="238" y="112"></point>
+        <point x="252" y="141"></point>
+        <point x="219" y="141"></point>
+        <point x="218" y="112"></point>
+      </polygon>
+      <circle x="234" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <rectangle endX="214" startY="185" marked="true" color="-1920102913" endY="194" startX="181" filled="true"></rectangle>
+      <circle x="144" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="144" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="234" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+    </shape>
+    <shape name="turtle" rotatable="true" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="215" y="204"></point>
+        <point x="240" y="233"></point>
+        <point x="246" y="254"></point>
+        <point x="228" y="266"></point>
+        <point x="215" y="252"></point>
+        <point x="193" y="210"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="195" y="90"></point>
+        <point x="225" y="75"></point>
+        <point x="245" y="75"></point>
+        <point x="260" y="89"></point>
+        <point x="269" y="108"></point>
+        <point x="261" y="124"></point>
+        <point x="240" y="105"></point>
+        <point x="225" y="105"></point>
+        <point x="210" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="105" y="90"></point>
+        <point x="75" y="75"></point>
+        <point x="55" y="75"></point>
+        <point x="40" y="89"></point>
+        <point x="31" y="108"></point>
+        <point x="39" y="124"></point>
+        <point x="60" y="105"></point>
+        <point x="75" y="105"></point>
+        <point x="90" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="132" y="85"></point>
+        <point x="134" y="64"></point>
+        <point x="107" y="51"></point>
+        <point x="108" y="17"></point>
+        <point x="150" y="2"></point>
+        <point x="192" y="18"></point>
+        <point x="192" y="52"></point>
+        <point x="169" y="65"></point>
+        <point x="172" y="87"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="85" y="204"></point>
+        <point x="60" y="233"></point>
+        <point x="54" y="254"></point>
+        <point x="72" y="266"></point>
+        <point x="85" y="252"></point>
+        <point x="107" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="119" y="75"></point>
+        <point x="179" y="75"></point>
+        <point x="209" y="101"></point>
+        <point x="224" y="135"></point>
+        <point x="220" y="225"></point>
+        <point x="175" y="261"></point>
+        <point x="128" y="261"></point>
+        <point x="81" y="224"></point>
+        <point x="74" y="135"></point>
+        <point x="88" y="99"></point>
+      </polygon>
+    </shape>
+    <shape name="wheel" rotatable="false" editableColorIndex="0">
+      <circle x="3" y="3" marked="true" color="-1920102913" diameter="294" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <line endX="150" startY="285" marked="true" color="-1920102913" endY="15" startX="150"></line>
+      <line endX="285" startY="150" marked="true" color="-1920102913" endY="150" startX="15"></line>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+      <line endX="79" startY="40" marked="true" color="-1920102913" endY="269" startX="216"></line>
+      <line endX="269" startY="84" marked="true" color="-1920102913" endY="221" startX="40"></line>
+      <line endX="269" startY="216" marked="true" color="-1920102913" endY="79" startX="40"></line>
+      <line endX="221" startY="40" marked="true" color="-1920102913" endY="269" startX="84"></line>
+    </shape>
+    <shape name="wolf" rotatable="false" editableColorIndex="0">
+      <polygon color="255" filled="true" marked="false">
+        <point x="253" y="133"></point>
+        <point x="245" y="131"></point>
+        <point x="245" y="133"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="2" y="194"></point>
+        <point x="13" y="197"></point>
+        <point x="30" y="191"></point>
+        <point x="38" y="193"></point>
+        <point x="38" y="205"></point>
+        <point x="20" y="226"></point>
+        <point x="20" y="257"></point>
+        <point x="27" y="265"></point>
+        <point x="38" y="266"></point>
+        <point x="40" y="260"></point>
+        <point x="31" y="253"></point>
+        <point x="31" y="230"></point>
+        <point x="60" y="206"></point>
+        <point x="68" y="198"></point>
+        <point x="75" y="209"></point>
+        <point x="66" y="228"></point>
+        <point x="65" y="243"></point>
+        <point x="82" y="261"></point>
+        <point x="84" y="268"></point>
+        <point x="100" y="267"></point>
+        <point x="103" y="261"></point>
+        <point x="77" y="239"></point>
+        <point x="79" y="231"></point>
+        <point x="100" y="207"></point>
+        <point x="98" y="196"></point>
+        <point x="119" y="201"></point>
+        <point x="143" y="202"></point>
+        <point x="160" y="195"></point>
+        <point x="166" y="210"></point>
+        <point x="172" y="213"></point>
+        <point x="173" y="238"></point>
+        <point x="167" y="251"></point>
+        <point x="160" y="248"></point>
+        <point x="154" y="265"></point>
+        <point x="169" y="264"></point>
+        <point x="178" y="247"></point>
+        <point x="186" y="240"></point>
+        <point x="198" y="260"></point>
+        <point x="200" y="271"></point>
+        <point x="217" y="271"></point>
+        <point x="219" y="262"></point>
+        <point x="207" y="258"></point>
+        <point x="195" y="230"></point>
+        <point x="192" y="198"></point>
+        <point x="210" y="184"></point>
+        <point x="227" y="164"></point>
+        <point x="242" y="144"></point>
+        <point x="259" y="145"></point>
+        <point x="284" y="151"></point>
+        <point x="277" y="141"></point>
+        <point x="293" y="140"></point>
+        <point x="299" y="134"></point>
+        <point x="297" y="127"></point>
+        <point x="273" y="119"></point>
+        <point x="270" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="-1" y="195"></point>
+        <point x="14" y="180"></point>
+        <point x="36" y="166"></point>
+        <point x="40" y="153"></point>
+        <point x="53" y="140"></point>
+        <point x="82" y="131"></point>
+        <point x="134" y="133"></point>
+        <point x="159" y="126"></point>
+        <point x="188" y="115"></point>
+        <point x="227" y="108"></point>
+        <point x="236" y="102"></point>
+        <point x="238" y="98"></point>
+        <point x="268" y="86"></point>
+        <point x="269" y="92"></point>
+        <point x="281" y="87"></point>
+        <point x="269" y="103"></point>
+        <point x="269" y="113"></point>
+      </polygon>
+    </shape>
+    <shape name="x" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="270" y="75"></point>
+        <point x="225" y="30"></point>
+        <point x="30" y="225"></point>
+        <point x="75" y="270"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="75"></point>
+        <point x="75" y="30"></point>
+        <point x="270" y="225"></point>
+        <point x="225" y="270"></point>
+      </polygon>
+    </shape>
+  </turtleShapes>
+  <linkShapes>
+    <shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"></dash>
+          <dash value="0.0"></dash>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <previewCommands>setup repeat 75 [ go ]</previewCommands>
+  <experiments>
+    <experiment name="E2a_trait" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="1">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>student-table</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;requests: trait&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-students">
+          <value value="61"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-ai">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-first-share">
+          <value value="0.115"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="E2b_switch" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="1">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>student-table</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;requests: switch&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-students">
+          <value value="61"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-ai">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-first-share">
+          <value value="0.115"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="E2c_null" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="1">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>student-table</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;custom&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-students">
+          <value value="61"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-ai">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-first-share">
+          <value value="0.115"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="student-requests?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="trait-strength">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="carry-requests">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="carry-revision">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-trait-link">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-carry">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-shift">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="effort-mu1">
+          <value value="2.83"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="effort-mu2">
+          <value value="2.12"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="effort-mu3">
+          <value value="2.29"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="effort-noise">
+          <value value="1.74"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="E2d_combined" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="1">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>student-table</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;custom&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-students">
+          <value value="61"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-ai">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-first-share">
+          <value value="0.115"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="student-requests?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="trait-strength">
+          <value value="0.73"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="carry-requests">
+          <value value="-0.48"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="carry-revision">
+          <value value="0.3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-trait-link">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-carry">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-shift">
+          <value value="0.8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="effort-mu1">
+          <value value="2.83"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="effort-mu2">
+          <value value="2.03"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="effort-mu3">
+          <value value="2.21"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="effort-noise">
+          <value value="1.39"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="E3a" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="150">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>mean-student-skill</metric>
+        <metric>student-skill-gain</metric>
+        <metric>share-of "IND"</metric>
+        <metric>share-of "ZPD-H"</metric>
+        <metric>share-of "ZPD-AI"</metric>
+        <metric>share-of "EASY-AI"</metric>
+        <metric>interiorized-pairs</metric>
+        <metric>independent-reach</metric>
+        <metric>assisted-reach</metric>
+        <metric>zpd-width</metric>
+        <metric>mean-quality-ai</metric>
+        <metric>student-table</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;no AI&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-students">
+          <value value="61"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-ai">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-first-share">
+          <value value="0.115"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="E3b" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="150">
+      <setup>setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>mean-student-skill</metric>
+        <metric>student-skill-gain</metric>
+        <metric>share-of "IND"</metric>
+        <metric>share-of "ZPD-H"</metric>
+        <metric>share-of "ZPD-AI"</metric>
+        <metric>share-of "EASY-AI"</metric>
+        <metric>interiorized-pairs</metric>
+        <metric>independent-reach</metric>
+        <metric>assisted-reach</metric>
+        <metric>zpd-width</metric>
+        <metric>mean-quality-ai</metric>
+        <metric>student-table</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="scenario">
+          <value value="&quot;requests: trait&quot;"></value>
+          <value value="&quot;requests: switch&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-students">
+          <value value="61"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="num-ai">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="help-first-share">
+          <value value="0"></value>
+          <value value="0.115"></value>
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+  </experiments>
+</model>
